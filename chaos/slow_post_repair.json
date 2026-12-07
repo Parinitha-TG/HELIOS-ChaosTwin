@@ -1,0 +1,19 @@
+{
+    "timestamp": "2026-12-07T16:28:36.570608",
+    "target_url": "http://127.0.0.1:8001/products/slow/1",
+    "method": "GET",
+    "virtual_users": 10,
+    "duration_seconds": 30,
+    "total_requests": 19582,
+    "successful_requests": 19582,
+    "failed_requests": 0,
+    "error_rate_percent": 0.0,
+    "throughput_requests_per_second": 647.8,
+    "latency_ms": {
+        "average": 15.32,
+        "p50": 13.91,
+        "p95": 24.99,
+        "p99": 38.46
+    },
+    "error_details": []
+}

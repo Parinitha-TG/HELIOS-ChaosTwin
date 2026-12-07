@@ -1,0 +1,31 @@
+{
+    "comparison_timestamp": "2026-12-07T16:29:55.478448",
+    "baseline": "chaos/slow_baseline.json",
+    "post_repair": "chaos/slow_post_repair.json",
+    "baseline_url": "http://127.0.0.1:8000/products/slow/1",
+    "post_repair_url": "http://127.0.0.1:8001/products/slow/1",
+    "test_configuration": {
+        "method": "GET",
+        "virtual_users": 10,
+        "duration_seconds": 30
+    },
+    "p95_latency": {
+        "before_ms": 547.67,
+        "after_ms": 24.99,
+        "improvement_percent": 95.44
+    },
+    "average_latency": {
+        "before_ms": 526.67,
+        "after_ms": 15.32,
+        "improvement_percent": 97.09
+    },
+    "throughput": {
+        "before_rps": 18.25,
+        "after_rps": 647.8,
+        "change_percent": 3449.59
+    },
+    "error_rate": {
+        "before_percent": 0.0,
+        "after_percent": 0.0
+    }
+}
