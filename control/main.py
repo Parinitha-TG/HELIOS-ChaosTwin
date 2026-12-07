@@ -9,6 +9,8 @@ import re
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from chaos.runner import run_load_test, save_report
@@ -20,12 +22,16 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SHADOW_ROOT = PROJECT_ROOT / "shadow_twin"
 DEFAULT_TARGET_FILE = DEFAULT_SHADOW_ROOT / "store_app" / "main.py"
 REPORTS_DIR = PROJECT_ROOT / "reports"
+DASHBOARD_DIR = PROJECT_ROOT / "dashboard"
 
 app = FastAPI(
     title="ChaosTwin Controller API",
     description="Orchestrates Shadow Twin load tests, validated patching, verification, and rollback.",
     version="1.0.0",
 )
+
+if DASHBOARD_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(DASHBOARD_DIR)), name="static")
 
 
 class WorkflowRequest(BaseModel):
@@ -372,6 +378,15 @@ async def run_healing_workflow(req: WorkflowRequest) -> dict[str, Any]:
         return state.to_dict()
 
 
+@app.get("/")
+async def serve_dashboard() -> FileResponse:
+    """Serve the ChaosTwin dashboard HTML."""
+    index_path = DASHBOARD_DIR / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(status_code=404, detail="Dashboard index.html not found.")
+    return FileResponse(index_path)
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     """Controller health check."""
@@ -396,13 +411,32 @@ async def trigger_workflow(request: WorkflowRequest) -> dict[str, Any]:
     return await run_healing_workflow(request)
 
 
+@app.post("/workflow/demo")
+async def trigger_demo_workflow() -> dict[str, Any]:
+    """Run the controlled Shadow Twin demo workflow without requiring client-side paths."""
+    demo_request = WorkflowRequest(
+        target_url="http://127.0.0.1:8001/products/slow/5",
+        method="GET",
+        virtual_users=5,
+        duration_seconds=5.0,
+        max_p95_ms=200.0,
+        max_error_rate=0.05,
+        shadow_root=str(DEFAULT_SHADOW_ROOT),
+        target_file=str(DEFAULT_TARGET_FILE),
+        allowed_function="slow_product_lookup",
+        patched_content="",
+    )
+    return await run_healing_workflow(demo_request)
+
+
 @app.post("/rollback")
-async def trigger_rollback(request: RollbackRequest) -> dict[str, Any]:
+async def trigger_rollback(request: RollbackRequest | None = None) -> dict[str, Any]:
     """Manually roll back a Shadow Twin file from its backup."""
+    req = request or RollbackRequest()
     state = get_state()
-    shadow_root = request.shadow_root or state.shadow_root or str(DEFAULT_SHADOW_ROOT)
-    file_path = request.file_path or state.target_file or str(DEFAULT_TARGET_FILE)
-    backup_file = request.backup_file or state.backup_file
+    shadow_root = req.shadow_root or state.shadow_root or str(DEFAULT_SHADOW_ROOT)
+    file_path = req.file_path or state.target_file or str(DEFAULT_TARGET_FILE)
+    backup_file = req.backup_file or state.backup_file
 
     if not backup_file:
         raise HTTPException(

@@ -138,6 +138,10 @@ async def get_products():
     }
 )
 async def slow_product_lookup(product_id: int):
+    # Controlled fault for ChaosTwin demonstration.
+    # The repair engine should remove this delay.
+    # Repair: removed artificial delay
+
     product = get_product_by_id(product_id)
 
     if product is None:
@@ -145,8 +149,6 @@ async def slow_product_lookup(product_id: int):
             status_code=404,
             detail="Product not found"
         )
-
-    # Repair: removed artificial delay
 
     return {
         "message": "Slow product lookup completed",
