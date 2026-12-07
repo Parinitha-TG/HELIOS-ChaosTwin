@@ -6,6 +6,7 @@ import json
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 # Calculate percentile latency
@@ -150,7 +151,6 @@ def compare_reports(baseline_path, post_repair_path):
 
     # Validate that both tests used the same configuration
     config_fields = [
-        "target_url",
         "method",
         "virtual_users",
         "duration_seconds"
@@ -162,6 +162,19 @@ def compare_reports(baseline_path, post_repair_path):
                 f"Test configurations do not match: {field}"
             )
 
+    # Allow different server URLs, but require the same API endpoint
+    baseline_url = urlsplit(baseline["target_url"])
+    post_repair_url = urlsplit(post_repair["target_url"])
+
+    if (
+        baseline_url.path != post_repair_url.path
+        or baseline_url.query != post_repair_url.query
+    ):
+        raise ValueError(
+            "Baseline and post-repair URLs must use the same "
+            "endpoint path and query parameters."
+        )
+
     before = baseline["latency_ms"]
     after = post_repair["latency_ms"]
 
@@ -172,6 +185,8 @@ def compare_reports(baseline_path, post_repair_path):
         "comparison_timestamp": datetime.now().isoformat(),
         "baseline": baseline_path,
         "post_repair": post_repair_path,
+        "baseline_url": baseline["target_url"],
+        "post_repair_url": post_repair["target_url"],
         "test_configuration": {
             field: baseline.get(field) for field in config_fields
         },
@@ -273,8 +288,12 @@ def main():
             print(json.dumps(comparison, indent=4))
             save_report(comparison, args.output)
 
-        except (FileNotFoundError, KeyError, json.JSONDecodeError,
-                ValueError) as error:
+        except (
+            FileNotFoundError,
+            KeyError,
+            json.JSONDecodeError,
+            ValueError
+        ) as error:
             parser.error(f"Could not compare reports: {error}")
 
     else:
