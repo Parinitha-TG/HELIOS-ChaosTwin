@@ -1,0 +1,420 @@
+"""FastAPI controller orchestrating Shadow Twin load testing, patching, and verification."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+from pathlib import Path
+import re
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from chaos.runner import run_load_test, save_report
+from control.patcher import apply_validated_patch, generate_diff, rollback
+from control.state import get_state
+from control.verifier import verify_patch
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SHADOW_ROOT = PROJECT_ROOT / "shadow_twin"
+DEFAULT_TARGET_FILE = DEFAULT_SHADOW_ROOT / "store_app" / "main.py"
+REPORTS_DIR = PROJECT_ROOT / "reports"
+
+app = FastAPI(
+    title="ChaosTwin Controller API",
+    description="Orchestrates Shadow Twin load tests, validated patching, verification, and rollback.",
+    version="1.0.0",
+)
+
+
+class WorkflowRequest(BaseModel):
+    """Configuration for a single Shadow Twin self-healing workflow run."""
+
+    target_url: str = Field(
+        default="http://127.0.0.1:8001/products/slow/5",
+        description="Shadow Twin endpoint URL to load test.",
+    )
+    method: str = Field(default="GET", description="HTTP method for load tests.")
+    virtual_users: int = Field(default=5, ge=1)
+    duration_seconds: float = Field(default=5.0, gt=0)
+    payload: Any | None = Field(default=None)
+    headers: dict[str, str] | None = Field(default=None)
+    timeout: float = Field(default=10.0, gt=0)
+    max_p95_ms: float = Field(
+        default=200.0,
+        gt=0,
+        description="P95 latency threshold in ms above which an anomaly is flagged.",
+    )
+    max_error_rate: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=1.0,
+        description="Error rate fraction threshold (0..1) above which an anomaly is flagged.",
+    )
+    shadow_root: str = Field(default=str(DEFAULT_SHADOW_ROOT))
+    target_file: str = Field(default=str(DEFAULT_TARGET_FILE))
+    allowed_function: str = Field(default="slow_product_lookup")
+    patched_content: str | None = Field(
+        default=None,
+        description="Approved patched Python file content to apply if an anomaly is detected.",
+    )
+    pytest_timeout: int = Field(default=60, ge=1)
+    save_reports: bool = Field(default=True)
+
+
+class RollbackRequest(BaseModel):
+    """Optional overrides for manual rollback on Shadow Twin."""
+
+    shadow_root: str | None = None
+    file_path: str | None = None
+    backup_file: str | None = None
+
+
+def normalize_metrics(report: dict[str, Any]) -> dict[str, float]:
+    """Normalize a chaos/runner.py report into verifier-compatible metrics."""
+    latency = report.get("latency_ms") or {}
+    p95_ms = float(latency.get("p95", 0.0))
+    error_rate_percent = float(report.get("error_rate_percent", 0.0))
+    error_rate = max(0.0, min(1.0, error_rate_percent / 100.0))
+    rps = float(report.get("throughput_requests_per_second", 0.0))
+    return {
+        "p95_ms": p95_ms,
+        "error_rate": round(error_rate, 6),
+        "rps": rps,
+    }
+
+
+def detect_anomaly(
+    metrics: dict[str, float],
+    max_p95_ms: float,
+    max_error_rate: float,
+) -> tuple[bool, list[str]]:
+    """Detect high P95 latency or error rate against configured thresholds."""
+    reasons: list[str] = []
+    if metrics["p95_ms"] > max_p95_ms:
+        reasons.append(
+            f"P95 latency {metrics['p95_ms']} ms exceeds threshold {max_p95_ms} ms."
+        )
+    if metrics["error_rate"] > max_error_rate:
+        reasons.append(
+            f"Error rate {metrics['error_rate']} exceeds threshold {max_error_rate}."
+        )
+    return len(reasons) > 0, reasons
+
+
+def _find_top_level_function(
+    tree: ast.Module, function_name: str
+) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """Locate a top-level function node by name."""
+    for node in tree.body:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == function_name
+        ):
+            return node
+    return None
+
+
+def _build_default_slow_lookup_patch(
+    original_lines: list[str],
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> str:
+    """Remove await asyncio.sleep(...) only inside the target function body."""
+    body_start_lineno = func_node.body[0].lineno if func_node.body else func_node.lineno + 1
+    start_idx = body_start_lineno - 1
+    end_idx = func_node.end_lineno or func_node.lineno
+    body_lines = original_lines[start_idx:end_idx]
+
+    updated_body_lines: list[str] = []
+    removed_any = False
+    sleep_pattern = re.compile(r"^(\s*)await\s+asyncio\.sleep\([^)]*\)\s*(?:#.*)?$")
+
+    for line in body_lines:
+        match = sleep_pattern.match(line)
+        if match:
+            indent = match.group(1)
+            line_ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+            updated_body_lines.append(f"{indent}# Repair: removed artificial delay{line_ending}")
+            removed_any = True
+        else:
+            updated_body_lines.append(line)
+
+    if not removed_any:
+        raise ValueError(
+            f"No 'await asyncio.sleep(...)' statement found inside '{func_node.name}'."
+        )
+
+    patched = "".join(
+        original_lines[:start_idx] + updated_body_lines + original_lines[end_idx:]
+    )
+    if not patched.strip():
+        raise ValueError("Generated patched content is empty.")
+    return patched
+
+
+def prepare_scoped_patch(
+    original_content: str,
+    allowed_function: str,
+    proposed_content: str | None,
+) -> str:
+    """
+    Prepare patched file content while preserving all AST nodes outside allowed_function.
+
+    - If proposed_content is None or empty/whitespace, builds a targeted repair inside
+      allowed_function's body.
+    - If proposed_content is a single-function snippet for allowed_function, splices it
+      into original_content at the function's exact location.
+    - Otherwise returns proposed_content unchanged so validate_patch_scope enforces scope.
+    """
+    if not original_content or not original_content.strip():
+        raise ValueError("Original target file is empty.")
+
+    original_tree = ast.parse(original_content)
+    target_node = _find_top_level_function(original_tree, allowed_function)
+    if target_node is None or target_node.end_lineno is None:
+        raise ValueError(
+            f"Approved function '{allowed_function}' not found in target file."
+        )
+
+    original_lines = original_content.splitlines(keepends=True)
+
+    if proposed_content is None or not proposed_content.strip():
+        return _build_default_slow_lookup_patch(original_lines, target_node)
+
+    try:
+        proposed_tree = ast.parse(proposed_content)
+    except SyntaxError:
+        # Let apply_validated_patch report syntax errors through validate_syntax.
+        return proposed_content
+
+    if len(proposed_tree.body) == 1:
+        only_node = proposed_tree.body[0]
+        if (
+            isinstance(only_node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and only_node.name == allowed_function
+        ):
+            if only_node.decorator_list and target_node.decorator_list:
+                start_idx = target_node.decorator_list[0].lineno - 1
+            else:
+                start_idx = target_node.lineno - 1
+            end_idx = target_node.end_lineno
+
+            snippet = proposed_content
+            if not snippet.endswith(("\n", "\r\n")) and end_idx < len(original_lines):
+                snippet += "\n"
+            result = "".join(
+                original_lines[:start_idx] + [snippet] + original_lines[end_idx:]
+            )
+            if not result.strip():
+                raise ValueError("Patched content cannot be empty.")
+            return result
+
+    if not proposed_content.strip():
+        raise ValueError("Patched content cannot be empty.")
+
+    return proposed_content
+
+
+def _ensure_shadow_only(shadow_root: str, target_file: str) -> tuple[Path, Path]:
+    """Ensure operations target the Shadow Twin directory and never the live app."""
+    resolved_shadow = Path(shadow_root).resolve()
+    expected_shadow = DEFAULT_SHADOW_ROOT.resolve()
+    if resolved_shadow != expected_shadow:
+        raise ValueError(
+            f"Blocked: shadow_root must be {expected_shadow} to keep live app untouched."
+        )
+
+    resolved_target = Path(target_file).resolve()
+    try:
+        resolved_target.relative_to(resolved_shadow)
+    except ValueError as exc:
+        raise ValueError(
+            "Blocked: target_file must reside inside the Shadow Twin directory."
+        ) from exc
+
+    return resolved_shadow, resolved_target
+
+
+async def run_healing_workflow(req: WorkflowRequest) -> dict[str, Any]:
+    """Execute baseline -> detect -> patch -> pytest + post-repair load test -> verify/rollback."""
+    state = get_state()
+    if state.running:
+        raise HTTPException(
+            status_code=409,
+            detail="A controller workflow is already running.",
+        )
+
+    try:
+        resolved_shadow, resolved_target = _ensure_shadow_only(
+            req.shadow_root, req.target_file
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    state.reset_for_run(
+        shadow_root=str(resolved_shadow),
+        target_url=req.target_url,
+        target_file=str(resolved_target),
+        allowed_function=req.allowed_function,
+        max_p95_ms=req.max_p95_ms,
+        max_error_rate=req.max_error_rate,
+    )
+
+    try:
+        # 1. Baseline load test on Shadow Twin
+        baseline_report = await run_load_test(
+            url=req.target_url,
+            method=req.method,
+            virtual_users=req.virtual_users,
+            duration_seconds=req.duration_seconds,
+            payload=req.payload,
+            headers=req.headers,
+            timeout=req.timeout,
+        )
+        state.baseline_report = baseline_report
+        if req.save_reports:
+            save_report(baseline_report, REPORTS_DIR / "baseline.json")
+
+        baseline_metrics = normalize_metrics(baseline_report)
+        state.baseline_metrics = baseline_metrics
+
+        # 2. Detect high P95 / error rate
+        state.set_phase("anomaly_detection")
+        anomaly_detected, reasons = detect_anomaly(
+            baseline_metrics, req.max_p95_ms, req.max_error_rate
+        )
+        state.anomaly_detected = anomaly_detected
+        state.anomaly_reasons = reasons
+
+        if not anomaly_detected:
+            state.finish(
+                phase="healthy_no_patch_needed",
+                status="no_action_needed",
+            )
+            return state.to_dict()
+
+        # 3. Apply approved patch via patcher
+        state.set_phase("applying_patch")
+        original_content = resolved_target.read_text(encoding="utf-8")
+        scoped_patched_content = prepare_scoped_patch(
+            original_content=original_content,
+            allowed_function=req.allowed_function,
+            proposed_content=req.patched_content,
+        )
+        if not scoped_patched_content or not scoped_patched_content.strip():
+            raise ValueError("Patched content cannot be empty.")
+
+        state.patch_diff = generate_diff(original_content, scoped_patched_content)
+
+        patch_message = apply_validated_patch(
+            shadow_root=str(resolved_shadow),
+            file_path=str(resolved_target),
+            patched_content=scoped_patched_content,
+            allowed_function=req.allowed_function,
+        )
+        backup_path = resolved_target.with_suffix(
+            resolved_target.suffix + ".backup"
+        )
+        state.patch_applied = True
+        state.patch_message = patch_message
+        state.backup_file = str(backup_path)
+
+        # 4. Run identical post-repair load test + pytest + verify/rollback
+        state.set_phase("verifying")
+        after_report = await run_load_test(
+            url=req.target_url,
+            method=req.method,
+            virtual_users=req.virtual_users,
+            duration_seconds=req.duration_seconds,
+            payload=req.payload,
+            headers=req.headers,
+            timeout=req.timeout,
+        )
+        state.post_repair_report = after_report
+        if req.save_reports:
+            save_report(after_report, REPORTS_DIR / "after.json")
+
+        after_metrics = normalize_metrics(after_report)
+        state.post_repair_metrics = after_metrics
+
+        verification = await asyncio.to_thread(
+            verify_patch,
+            str(PROJECT_ROOT),
+            str(resolved_shadow),
+            str(resolved_target),
+            str(backup_path),
+            req.pytest_timeout,
+            baseline_metrics,
+            after_metrics,
+        )
+        state.verification = verification
+
+        if verification.get("success"):
+            state.finish(phase="completed", status="succeeded")
+        elif verification.get("rollback_success"):
+            state.finish(
+                phase="rolled_back",
+                status="rolled_back",
+                error=verification.get("message"),
+            )
+        else:
+            state.finish(
+                phase="failed",
+                status="failed",
+                error=verification.get("message"),
+            )
+
+        return state.to_dict()
+
+    except Exception as exc:
+        state.finish(phase="failed", status="failed", error=str(exc))
+        return state.to_dict()
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    """Controller health check."""
+    return {"status": "healthy", "service": "ChaosTwin Controller"}
+
+
+@app.get("/status")
+async def get_workflow_status() -> dict[str, Any]:
+    """Return current controller workflow status and results for dashboard integration."""
+    return get_state().to_dict()
+
+
+@app.get("/results")
+async def get_workflow_results() -> dict[str, Any]:
+    """Return the latest controller workflow results."""
+    return get_state().to_dict()
+
+
+@app.post("/workflow/run")
+async def trigger_workflow(request: WorkflowRequest) -> dict[str, Any]:
+    """Run the full Shadow Twin baseline, patch, test, and verification workflow."""
+    return await run_healing_workflow(request)
+
+
+@app.post("/rollback")
+async def trigger_rollback(request: RollbackRequest) -> dict[str, Any]:
+    """Manually roll back a Shadow Twin file from its backup."""
+    state = get_state()
+    shadow_root = request.shadow_root or state.shadow_root or str(DEFAULT_SHADOW_ROOT)
+    file_path = request.file_path or state.target_file or str(DEFAULT_TARGET_FILE)
+    backup_file = request.backup_file or state.backup_file
+
+    if not backup_file:
+        raise HTTPException(
+            status_code=400,
+            detail="No backup_file provided or recorded in controller state.",
+        )
+
+    try:
+        _ensure_shadow_only(shadow_root, file_path)
+        message = rollback(shadow_root, file_path, backup_file)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    state.set_phase("rolled_back", status="rolled_back")
+    return {"success": True, "message": message, "state": state.to_dict()}

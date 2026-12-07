@@ -1,5 +1,5 @@
 
-from store_app.db import get_db_connection
+from .db import get_db_connection
 
 
 def process_checkout(customer_name, product_id, quantity):

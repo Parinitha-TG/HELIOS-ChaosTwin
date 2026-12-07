@@ -4,13 +4,12 @@ import asyncio
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from store_app.db import (
+from .db import (
     initialize_database,
     get_all_products,
     get_product_by_id
 )
-
-from store_app.checkout import process_checkout
+from .checkout import process_checkout
 
 
 # API Documentation Categories
@@ -139,7 +138,6 @@ async def get_products():
     }
 )
 async def slow_product_lookup(product_id: int):
-
     product = get_product_by_id(product_id)
 
     if product is None:
@@ -147,6 +145,8 @@ async def slow_product_lookup(product_id: int):
             status_code=404,
             detail="Product not found"
         )
+
+    # Repair: removed artificial delay
 
     return {
         "message": "Slow product lookup completed",
@@ -196,7 +196,6 @@ calculates the total amount, creates an order and updates stock.
     }
 )
 async def checkout(request: CheckoutRequest):
-
     try:
         if not request.customer_name.strip():
             raise HTTPException(
