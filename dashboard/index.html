@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ChaosTwin — Self-Healing Shadow Twin Dashboard</title>
+    <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+    <div class="container">
+        <header class="header">
+            <div>
+                <h1>ChaosTwin</h1>
+                <p class="subtitle">
+                    Autonomous Shadow Twin Load Testing, Anomaly Detection, Validated Patching &amp; Rollback
+                </p>
+                <p class="target-info">
+                    Demo Target: <code>http://127.0.0.1:8001/products/slow/5</code> &middot;
+                    Function: <code>slow_product_lookup</code> &middot;
+                    Thresholds: <code>P95 &gt; 200 ms</code> / <code>Error &gt; 5%</code>
+                </p>
+            </div>
+            <div class="actions">
+                <button id="start-btn" class="btn btn-primary" type="button">
+                    Start Chaos Test / Healing
+                </button>
+                <button id="rollback-btn" class="btn btn-danger" type="button" disabled>
+                    Rollback Patch
+                </button>
+            </div>
+        </header>
+
+        <div id="loading-banner" class="banner banner-info hidden" role="status">
+            <span class="spinner" aria-hidden="true"></span>
+            <span id="loading-text">Running workflow on Shadow Twin...</span>
+        </div>
+
+        <div id="error-banner" class="banner banner-error hidden" role="alert"></div>
+        <div id="success-banner" class="banner banner-success hidden" role="status"></div>
+
+        <section class="card">
+            <h2>Workflow Status</h2>
+            <div class="status-grid">
+                <div class="status-item">
+                    <span class="label">Status</span>
+                    <span id="status-badge" class="badge badge-neutral">idle</span>
+                </div>
+                <div class="status-item">
+                    <span class="label">Current Phase</span>
+                    <span id="phase-value" class="value">idle</span>
+                </div>
+                <div class="status-item">
+                    <span class="label">Running</span>
+                    <span id="running-badge" class="badge badge-neutral">No</span>
+                </div>
+                <div class="status-item">
+                    <span class="label">Anomaly Detected</span>
+                    <span id="anomaly-badge" class="badge badge-neutral">Pending</span>
+                </div>
+                <div class="status-item">
+                    <span class="label">Patch Applied</span>
+                    <span id="patch-badge" class="badge badge-neutral">No</span>
+                </div>
+                <div class="status-item">
+                    <span class="label">Verification</span>
+                    <span id="verification-badge" class="badge badge-neutral">Pending</span>
+                </div>
+            </div>
+            <ul id="anomaly-reasons" class="reasons-list hidden"></ul>
+        </section>
+
+        <section class="metrics-section">
+            <div class="card">
+                <h2>Baseline Metrics (Before Patch)</h2>
+                <div class="metric-cards">
+                    <div class="metric-box">
+                        <span class="label">P95 Latency</span>
+                        <span id="base-p95" class="metric-value">--</span>
+                    </div>
+                    <div class="metric-box">
+                        <span class="label">Error Rate</span>
+                        <span id="base-error" class="metric-value">--</span>
+                    </div>
+                    <div class="metric-box">
+                        <span class="label">Throughput</span>
+                        <span id="base-rps" class="metric-value">--</span>
+                    </div>
+                </div>
+                <p id="base-requests" class="meta-line">Requests: --</p>
+            </div>
+
+            <div class="card">
+                <h2>Post-Repair Metrics (After Patch)</h2>
+                <div class="metric-cards">
+                    <div class="metric-box">
+                        <span class="label">P95 Latency</span>
+                        <span id="after-p95" class="metric-value">--</span>
+                    </div>
+                    <div class="metric-box">
+                        <span class="label">Error Rate</span>
+                        <span id="after-error" class="metric-value">--</span>
+                    </div>
+                    <div class="metric-box">
+                        <span class="label">Throughput</span>
+                        <span id="after-rps" class="metric-value">--</span>
+                    </div>
+                </div>
+                <p id="after-requests" class="meta-line">Requests: --</p>
+            </div>
+        </section>
+
+        <section class="details-section">
+            <div class="card">
+                <h2>Patch Diff</h2>
+                <pre id="patch-diff" class="code-block">No patch diff generated yet.</pre>
+            </div>
+
+            <div class="card">
+                <h2>Verification &amp; Test Results</h2>
+                <div id="verification-summary" class="verification-summary">
+                    No verification results yet.
+                </div>
+                <pre id="pytest-output" class="code-block">Pytest output will appear here after verification.</pre>
+            </div>
+        </section>
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
