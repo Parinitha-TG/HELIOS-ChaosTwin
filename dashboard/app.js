@@ -13,8 +13,13 @@
     const faultBadge = document.getElementById("fault-badge");
     const anomalyBadge = document.getElementById("anomaly-badge");
     const patchBadge = document.getElementById("patch-badge");
+    const repairSourceBadge = document.getElementById("repair-source-badge");
     const verificationBadge = document.getElementById("verification-badge");
     const repairActionValue = document.getElementById("repair-action-value");
+    const gateResultsValue = document.getElementById("gate-results-value");
+    const llmModelValue = document.getElementById("llm-model-value");
+    const llmDiagnosisText = document.getElementById("llm-diagnosis-text");
+    const llmErrorText = document.getElementById("llm-error-text");
     const anomalyReasons = document.getElementById("anomaly-reasons");
 
     const baseP95 = document.getElementById("base-p95");
@@ -132,6 +137,44 @@
 
         repairActionValue.textContent = state.repair_action || "None yet";
 
+        const sourceMap = {
+            gemini_llm: ["Gemini LLM", "info"],
+            runtime_fallback: ["Runtime Fallback", "warning"],
+            runtime_fault: ["Runtime Fault", "info"],
+            code_patch: ["Code Patch", "info"],
+        };
+        const sourceInfo = sourceMap[state.repair_source];
+        if (sourceInfo) {
+            setBadge(repairSourceBadge, sourceInfo[0], sourceInfo[1]);
+        } else {
+            setBadge(repairSourceBadge, "None", "neutral");
+        }
+
+        const gates = state.gate_results;
+        if (!gates) {
+            gateResultsValue.textContent = "Not run yet";
+        } else if (!gates.attempted) {
+            gateResultsValue.textContent = `Skipped (${gates.message || "N/A"})`;
+        } else {
+            const fmtGate = (val) =>
+                val === true ? "PASS" : val === false ? "FAIL" : "N/A";
+            gateResultsValue.textContent =
+                `Syntax: ${fmtGate(gates.syntax)} | ` +
+                `Security: ${fmtGate(gates.security)} | ` +
+                `Scope: ${fmtGate(gates.scope)} — ${gates.message || ""}`;
+        }
+
+        llmModelValue.textContent = state.llm_model || "--";
+        llmDiagnosisText.textContent =
+            state.llm_diagnosis || "No Gemini diagnosis yet.";
+        if (state.llm_error) {
+            llmErrorText.textContent = `Gemini / Gate Note: ${state.llm_error}`;
+            llmErrorText.classList.remove("hidden");
+        } else {
+            llmErrorText.textContent = "";
+            llmErrorText.classList.add("hidden");
+        }
+
         anomalyReasons.innerHTML = "";
         if (Array.isArray(state.anomaly_reasons) && state.anomaly_reasons.length > 0) {
             state.anomaly_reasons.forEach((reason) => {
@@ -146,9 +189,10 @@
 
         const repairApplied = Boolean(
             state.patch_applied ||
-                (state.repair_mode === "runtime_fault" &&
-                    state.anomaly_detected === true &&
-                    state.fault_status === "disabled")
+                (state.anomaly_detected === true &&
+                    state.fault_status === "disabled" &&
+                    (state.repair_source === "runtime_fault" ||
+                        state.repair_source === "runtime_fallback"))
         );
         if (repairApplied) {
             setBadge(patchBadge, "Yes", "success");
@@ -210,7 +254,9 @@
 
         const canRollback =
             Boolean(state.backup_file) ||
-            (state.repair_mode === "runtime_fault" && state.fault_status === "disabled");
+            ((state.repair_mode === "runtime_fault" ||
+                state.repair_source === "runtime_fallback") &&
+                state.fault_status === "disabled");
         injectFaultBtn.disabled = Boolean(state.running);
         startBtn.disabled = Boolean(state.running);
         rollbackBtn.disabled = Boolean(state.running) || !canRollback;

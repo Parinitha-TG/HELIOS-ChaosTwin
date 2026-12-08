@@ -6,6 +6,7 @@ import ast
 import asyncio
 from pathlib import Path
 import re
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -16,6 +17,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from chaos.runner import run_load_test, save_report
+from control.llm import propose_repair_with_gemini
 from control.patcher import apply_validated_patch, generate_diff, rollback
 from control.state import get_state
 from control.verifier import compare_metrics, run_tests, verify_patch
@@ -71,7 +73,7 @@ class WorkflowRequest(BaseModel):
     save_reports: bool = Field(default=True)
     repair_mode: str = Field(
         default="runtime_fault",
-        description="'runtime_fault' to toggle /demo/inject-fault, or 'code_patch' for AST-scoped code patching.",
+        description="'gemini_first', 'runtime_fault', or 'code_patch'.",
     )
 
 
@@ -235,6 +237,162 @@ def prepare_scoped_patch(
     return proposed_content
 
 
+def _extract_function_source(original_content: str, function_name: str) -> str:
+    """Extract the source lines of a top-level function from a Python file."""
+    tree = ast.parse(original_content)
+    node = _find_top_level_function(tree, function_name)
+    if node is None or node.end_lineno is None:
+        raise ValueError(
+            f"Approved function '{function_name}' not found in target file."
+        )
+    lines = original_content.splitlines(keepends=True)
+    return "".join(lines[node.lineno - 1 : node.end_lineno])
+
+
+def _classify_gate_failure(error_message: str) -> dict[str, Any]:
+    """Classify which validation gate rejected a proposed patch."""
+    if "Syntax validation failed:" in error_message:
+        return {
+            "attempted": True,
+            "syntax": False,
+            "security": None,
+            "scope": None,
+            "passed": False,
+            "message": error_message,
+        }
+    if "Security validation failed:" in error_message:
+        return {
+            "attempted": True,
+            "syntax": True,
+            "security": False,
+            "scope": None,
+            "passed": False,
+            "message": error_message,
+        }
+    if "Scope validation failed:" in error_message:
+        return {
+            "attempted": True,
+            "syntax": True,
+            "security": True,
+            "scope": False,
+            "passed": False,
+            "message": error_message,
+        }
+    return {
+        "attempted": True,
+        "syntax": None,
+        "security": None,
+        "scope": None,
+        "passed": False,
+        "message": error_message,
+    }
+
+async def _run_runtime_recovery(
+    state: Any,
+    req: WorkflowRequest,
+    base_url: str,
+    baseline_metrics: dict[str, float],
+    repair_source: str,
+) -> dict[str, Any]:
+    """Disable injected runtime fault, verify with load test + pytest, and rollback on failure."""
+    state.set_phase("disabling_fault")
+    fault_response = await _set_shadow_fault(base_url, enabled=False)
+    state.fault_status = (
+        "enabled" if fault_response.get("fault_enabled") else "disabled"
+    )
+    state.repair_source = repair_source
+    prefix = "Runtime fallback: " if repair_source == "runtime_fallback" else ""
+    state.repair_action = (
+        f"{prefix}"
+        + (
+            fault_response.get("message")
+            or "Disabled runtime 500 ms fault via POST /demo/inject-fault."
+        )
+    )
+
+    state.set_phase("verifying")
+    after_report = await run_load_test(
+        url=req.target_url,
+        method=req.method,
+        virtual_users=req.virtual_users,
+        duration_seconds=req.duration_seconds,
+        payload=req.payload,
+        headers=req.headers,
+        timeout=req.timeout,
+    )
+    state.post_repair_report = after_report
+    if req.save_reports:
+        save_report(after_report, REPORTS_DIR / "after.json")
+
+    after_metrics = normalize_metrics(after_report)
+    state.post_repair_metrics = after_metrics
+
+    verification = await asyncio.to_thread(
+        run_tests,
+        str(PROJECT_ROOT),
+        req.pytest_timeout,
+    )
+    verification["tests_success"] = verification["success"]
+    verification["performance_validation"] = None
+    verification["rollback_attempted"] = False
+    verification["rollback_success"] = None
+    verification["rollback_message"] = None
+
+    try:
+        perf_result = compare_metrics(baseline_metrics, after_metrics)
+        verification["performance_validation"] = perf_result
+        if not perf_result["accepted"]:
+            verification["success"] = False
+    except (ValueError, TypeError) as exc:
+        verification["success"] = False
+        verification["performance_validation"] = {
+            "accepted": False,
+            "message": f"Invalid performance metrics: {exc}",
+        }
+
+    if verification["success"]:
+        verification["message"] = (
+            "Verification passed. Tests and performance validation passed. "
+            "Injected fault remains disabled on Shadow Twin."
+        )
+        state.verification = verification
+        state.finish(phase="completed", status="succeeded")
+        return state.to_dict()
+
+    verification["rollback_attempted"] = True
+    try:
+        await _set_shadow_fault(base_url, enabled=True)
+        state.fault_status = "enabled"
+        verification["rollback_success"] = True
+        verification["rollback_message"] = (
+            "Re-enabled runtime fault on Shadow Twin after failed verification."
+        )
+        verification["message"] = (
+            "Verification failed. Runtime fault was re-enabled."
+        )
+    except Exception as rollback_exc:
+        verification["rollback_success"] = False
+        verification["rollback_message"] = str(rollback_exc)
+        verification["message"] = (
+            "Verification failed AND runtime fault rollback failed."
+        )
+
+    state.verification = verification
+    if verification.get("rollback_success"):
+        state.finish(
+            phase="rolled_back",
+            status="rolled_back",
+            error=verification.get("message"),
+        )
+    else:
+        state.finish(
+            phase="failed",
+            status="failed",
+            error=verification.get("message"),
+        )
+    return state.to_dict()
+
+
 def _shadow_base_url(target_url: str) -> str:
     """Extract scheme://host:port for Shadow Twin control calls."""
     parts = urlsplit(target_url)
@@ -260,6 +418,36 @@ async def _set_shadow_fault(base_url: str, enabled: bool) -> dict[str, Any]:
         )
         response.raise_for_status()
         return response.json()
+
+
+async def _wait_for_shadow_health(
+    base_url: str,
+    timeout_seconds: float = 20.0,
+    poll_interval: float = 0.5,
+    settle_seconds: float = 1.5,
+) -> None:
+    """Poll the Shadow Twin /health endpoint until HTTP 200, then wait briefly to settle."""
+    health_url = f"{base_url}/health"
+    deadline = time.monotonic() + timeout_seconds
+
+    async with httpx.AsyncClient(timeout=2.0) as client:
+        while time.monotonic() < deadline:
+            try:
+                response = await client.get(health_url)
+                if response.status_code == 200:
+                    await asyncio.sleep(settle_seconds)
+                    return
+            except httpx.HTTPError:
+                pass
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(poll_interval, remaining))
+
+    raise TimeoutError(
+        f"Shadow Twin did not become healthy at {health_url} within {timeout_seconds:.0f}s."
+    )
 
 
 def _ensure_shadow_only(shadow_root: str, target_file: str) -> tuple[Path, Path]:
@@ -358,18 +546,120 @@ async def run_healing_workflow(req: WorkflowRequest) -> dict[str, Any]:
             return state.to_dict()
 
         if effective_mode == "runtime_fault":
-            # 3a. Disable injected runtime fault on Shadow Twin
-            state.set_phase("disabling_fault")
-            fault_response = await _set_shadow_fault(base_url, enabled=False)
-            state.fault_status = (
-                "enabled" if fault_response.get("fault_enabled") else "disabled"
-            )
-            state.repair_action = (
-                fault_response.get("message")
-                or "Disabled runtime 500 ms fault via POST /demo/inject-fault."
+            return await _run_runtime_recovery(
+                state=state,
+                req=req,
+                base_url=base_url,
+                baseline_metrics=baseline_metrics,
+                repair_source="runtime_fault",
             )
 
-            # 4a. Run identical post-repair load test + pytest + performance verification
+        proposed_code = req.patched_content
+        repair_source = "code_patch"
+
+        if effective_mode == "gemini_first":
+            state.set_phase("diagnosing_with_gemini")
+            original_content = resolved_target.read_text(encoding="utf-8")
+            func_source = _extract_function_source(
+                original_content, req.allowed_function
+            )
+            try:
+                relative_path = str(resolved_target.relative_to(PROJECT_ROOT))
+            except ValueError:
+                relative_path = str(resolved_target)
+
+            llm_result = await asyncio.to_thread(
+                propose_repair_with_gemini,
+                baseline_report,
+                baseline_metrics,
+                req.allowed_function,
+                func_source,
+                relative_path,
+            )
+            state.llm_model = llm_result.get("model")
+            state.llm_diagnosis = llm_result.get("diagnosis")
+            state.llm_error = llm_result.get("error")
+            proposed_code = llm_result.get("proposed_function")
+
+            if not proposed_code:
+                state.gate_results = {
+                    "attempted": False,
+                    "syntax": None,
+                    "security": None,
+                    "scope": None,
+                    "passed": False,
+                    "message": state.llm_error or "Gemini unavailable.",
+                }
+                return await _run_runtime_recovery(
+                    state=state,
+                    req=req,
+                    base_url=base_url,
+                    baseline_metrics=baseline_metrics,
+                    repair_source="runtime_fallback",
+                )
+
+            repair_source = "gemini_llm"
+
+        # 3b. Apply approved/proposed code patch via patcher + validation gates
+        state.set_phase("validating_and_applying_patch")
+        original_content = resolved_target.read_text(encoding="utf-8")
+        try:
+            scoped_patched_content = prepare_scoped_patch(
+                original_content=original_content,
+                allowed_function=req.allowed_function,
+                proposed_content=proposed_code,
+            )
+            if not scoped_patched_content or not scoped_patched_content.strip():
+                raise ValueError("Patched content cannot be empty.")
+
+            state.patch_diff = generate_diff(original_content, scoped_patched_content)
+
+            patch_message = apply_validated_patch(
+                shadow_root=str(resolved_shadow),
+                file_path=str(resolved_target),
+                patched_content=scoped_patched_content,
+                allowed_function=req.allowed_function,
+            )
+        except Exception as gate_exc:
+            state.gate_results = _classify_gate_failure(str(gate_exc))
+            if effective_mode == "gemini_first":
+                state.llm_error = str(gate_exc)
+                return await _run_runtime_recovery(
+                    state=state,
+                    req=req,
+                    base_url=base_url,
+                    baseline_metrics=baseline_metrics,
+                    repair_source="runtime_fallback",
+                )
+            raise
+
+        backup_path = resolved_target.with_suffix(
+            resolved_target.suffix + ".backup"
+        )
+        state.patch_applied = True
+        state.patch_message = patch_message
+        state.repair_source = repair_source
+        state.gate_results = {
+            "attempted": True,
+            "syntax": True,
+            "security": True,
+            "scope": True,
+            "passed": True,
+            "message": "Syntax, security, and scope validation passed.",
+        }
+        state.repair_action = (
+            f"Applied Gemini-proposed patch to {req.allowed_function}()."
+            if repair_source == "gemini_llm"
+            else f"Applied AST-scoped code patch to {req.allowed_function}()."
+        )
+        state.backup_file = str(backup_path)
+
+        # 4. Wait for Shadow Twin reload/health, then run post-repair load test + pytest + verify/rollback
+        state.set_phase("waiting_for_shadow_health")
+        verification = None
+
+        try:
+            await _wait_for_shadow_health(base_url)
             state.set_phase("verifying")
             after_report = await run_load_test(
                 url=req.target_url,
@@ -381,6 +671,7 @@ async def run_healing_workflow(req: WorkflowRequest) -> dict[str, Any]:
                 timeout=req.timeout,
             )
             state.post_repair_report = after_report
+
             if req.save_reports:
                 save_report(after_report, REPORTS_DIR / "after.json")
 
@@ -388,127 +679,65 @@ async def run_healing_workflow(req: WorkflowRequest) -> dict[str, Any]:
             state.post_repair_metrics = after_metrics
 
             verification = await asyncio.to_thread(
-                run_tests,
+                verify_patch,
                 str(PROJECT_ROOT),
+                str(resolved_shadow),
+                str(resolved_target),
+                str(backup_path),
                 req.pytest_timeout,
+                baseline_metrics,
+                after_metrics,
             )
-            verification["tests_success"] = verification["success"]
-            verification["performance_validation"] = None
-            verification["rollback_attempted"] = False
-            verification["rollback_success"] = None
-            verification["rollback_message"] = None
-
-            try:
-                perf_result = compare_metrics(baseline_metrics, after_metrics)
-                verification["performance_validation"] = perf_result
-                if not perf_result["accepted"]:
-                    verification["success"] = False
-            except (ValueError, TypeError) as exc:
-                verification["success"] = False
-                verification["performance_validation"] = {
-                    "accepted": False,
-                    "message": f"Invalid performance metrics: {exc}",
-                }
-
-            if verification["success"]:
-                verification["message"] = (
-                    "Verification passed. Tests and performance validation passed. "
-                    "Injected fault remains disabled on Shadow Twin."
-                )
-                state.verification = verification
-                state.finish(phase="completed", status="succeeded")
-                return state.to_dict()
-
-            # Roll back by re-enabling the runtime fault if verification fails
-            verification["rollback_attempted"] = True
-            try:
-                await _set_shadow_fault(base_url, enabled=True)
-                state.fault_status = "enabled"
-                verification["rollback_success"] = True
-                verification["rollback_message"] = (
-                    "Re-enabled runtime fault on Shadow Twin after failed verification."
-                )
-                verification["message"] = (
-                    "Verification failed. Runtime fault was re-enabled."
-                )
-            except Exception as rollback_exc:
-                verification["rollback_success"] = False
-                verification["rollback_message"] = str(rollback_exc)
-                verification["message"] = (
-                    "Verification failed AND runtime fault rollback failed."
-                )
-
             state.verification = verification
-            if verification.get("rollback_success"):
+
+        except Exception as verify_exc:
+            # A load-test/reporting/verifier exception must not leave a
+            # proposed patch active in the Shadow Twin.
+            rollback_success = False
+            rollback_message = None
+
+            if verification and verification.get("rollback_attempted"):
+                # verify_patch already tried to restore the backup.
+                rollback_success = bool(
+                    verification.get("rollback_success")
+                )
+                rollback_message = verification.get("rollback_message")
+            else:
+                try:
+                    rollback_message = rollback(
+                        str(resolved_shadow),
+                        str(resolved_target),
+                        str(backup_path),
+                    )
+                    rollback_success = True
+                except Exception as rollback_exc:
+                    rollback_message = str(rollback_exc)
+
+            state.patch_applied = not rollback_success
+            state.verification = {
+                "success": False,
+                "rollback_attempted": True,
+                "rollback_success": rollback_success,
+                "rollback_message": rollback_message,
+                "message": f"Verification raised an exception: {verify_exc}",
+            }
+
+            if rollback_success:
                 state.finish(
                     phase="rolled_back",
                     status="rolled_back",
-                    error=verification.get("message"),
+                    error=str(verify_exc),
                 )
             else:
                 state.finish(
                     phase="failed",
                     status="failed",
-                    error=verification.get("message"),
+                    error=(
+                        f"{verify_exc}; rollback failed: {rollback_message}"
+                    ),
                 )
+
             return state.to_dict()
-
-        # 3b. Apply approved code patch via patcher
-        state.set_phase("applying_patch")
-        original_content = resolved_target.read_text(encoding="utf-8")
-        scoped_patched_content = prepare_scoped_patch(
-            original_content=original_content,
-            allowed_function=req.allowed_function,
-            proposed_content=req.patched_content,
-        )
-        if not scoped_patched_content or not scoped_patched_content.strip():
-            raise ValueError("Patched content cannot be empty.")
-
-        state.patch_diff = generate_diff(original_content, scoped_patched_content)
-
-        patch_message = apply_validated_patch(
-            shadow_root=str(resolved_shadow),
-            file_path=str(resolved_target),
-            patched_content=scoped_patched_content,
-            allowed_function=req.allowed_function,
-        )
-        backup_path = resolved_target.with_suffix(
-            resolved_target.suffix + ".backup"
-        )
-        state.patch_applied = True
-        state.patch_message = patch_message
-        state.repair_action = f"Applied AST-scoped code patch to {req.allowed_function}()."
-        state.backup_file = str(backup_path)
-
-        # 4. Run identical post-repair load test + pytest + verify/rollback
-        state.set_phase("verifying")
-        after_report = await run_load_test(
-            url=req.target_url,
-            method=req.method,
-            virtual_users=req.virtual_users,
-            duration_seconds=req.duration_seconds,
-            payload=req.payload,
-            headers=req.headers,
-            timeout=req.timeout,
-        )
-        state.post_repair_report = after_report
-        if req.save_reports:
-            save_report(after_report, REPORTS_DIR / "after.json")
-
-        after_metrics = normalize_metrics(after_report)
-        state.post_repair_metrics = after_metrics
-
-        verification = await asyncio.to_thread(
-            verify_patch,
-            str(PROJECT_ROOT),
-            str(resolved_shadow),
-            str(resolved_target),
-            str(backup_path),
-            req.pytest_timeout,
-            baseline_metrics,
-            after_metrics,
-        )
-        state.verification = verification
 
         if verification.get("success"):
             state.finish(phase="completed", status="succeeded")
@@ -611,7 +840,7 @@ async def trigger_demo_workflow() -> dict[str, Any]:
         target_file=str(DEFAULT_TARGET_FILE),
         allowed_function="slow_product_lookup",
         patched_content=None,
-        repair_mode="runtime_fault",
+        repair_mode="gemini_first",
     )
     return await run_healing_workflow(demo_request)
 
@@ -635,7 +864,10 @@ async def trigger_rollback(request: RollbackRequest | None = None) -> dict[str, 
         state.set_phase("rolled_back", status="rolled_back")
         return {"success": True, "message": message, "state": state.to_dict()}
 
-    if state.repair_mode == "runtime_fault":
+    if state.repair_mode == "runtime_fault" or state.repair_source in {
+        "runtime_fault",
+        "runtime_fallback",
+    }:
         try:
             base_url = _shadow_base_url(
                 state.target_url or "http://127.0.0.1:8001/products/slow/5"

@@ -69,6 +69,10 @@
                     <span id="patch-badge" class="badge badge-neutral">No</span>
                 </div>
                 <div class="status-item">
+                    <span class="label">Repair Source</span>
+                    <span id="repair-source-badge" class="badge badge-neutral">None</span>
+                </div>
+                <div class="status-item">
                     <span class="label">Verification</span>
                     <span id="verification-badge" class="badge badge-neutral">Pending</span>
                 </div>
@@ -76,7 +80,21 @@
             <p class="meta-line">
                 <strong>Repair Action:</strong> <span id="repair-action-value">None yet</span>
             </p>
+            <p class="meta-line">
+                <strong>Validation Gates:</strong> <span id="gate-results-value">Not run yet</span>
+            </p>
             <ul id="anomaly-reasons" class="reasons-list hidden"></ul>
+        </section>
+
+        <section class="card">
+            <h2>Gemini Diagnosis</h2>
+            <p class="meta-line">
+                <strong>Model:</strong> <span id="llm-model-value">--</span>
+            </p>
+            <p id="llm-diagnosis-text" class="verification-summary">
+                No Gemini diagnosis yet.
+            </p>
+            <p id="llm-error-text" class="meta-line hidden"></p>
         </section>
 
         <section class="metrics-section">

@@ -30,8 +30,13 @@ class ControllerState:
     patch_diff: str | None = None
     patch_message: str | None = None
     repair_mode: str = "runtime_fault"
+    repair_source: str | None = None
     fault_status: str = "unknown"
     repair_action: str | None = None
+    llm_diagnosis: str | None = None
+    llm_model: str | None = None
+    llm_error: str | None = None
+    gate_results: dict[str, Any] | None = None
     post_repair_report: dict[str, Any] | None = None
     post_repair_metrics: dict[str, float] | None = None
     verification: dict[str, Any] | None = None
@@ -72,7 +77,12 @@ class ControllerState:
         self.patch_diff = None
         self.patch_message = None
         self.repair_mode = repair_mode
+        self.repair_source = None
         self.repair_action = None
+        self.llm_diagnosis = None
+        self.llm_model = None
+        self.llm_error = None
+        self.gate_results = None
         self.post_repair_report = None
         self.post_repair_metrics = None
         self.verification = None
