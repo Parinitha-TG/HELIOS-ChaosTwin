@@ -25,8 +25,24 @@ tags_metadata = [
     {
         "name": "Checkout",
         "description": "Place customer orders and manage product stock."
+    },
+    {
+        "name": "Chaos Demo",
+        "description": "Runtime fault injection controls for Shadow Twin demonstrations."
     }
 ]
+
+
+class FaultInjectionRequest(BaseModel):
+    enabled: bool = Field(
+        default=True,
+        description="Enable (true) or disable (false) the controlled 500 ms delay on /products/slow/{product_id}."
+    )
+
+
+_fault_state = {
+    "slow_lookup_enabled": False,
+}
 
 
 # Initialize FastAPI
@@ -128,6 +144,40 @@ async def get_products():
     }
 
 
+@app.post(
+    "/demo/inject-fault",
+    tags=["Chaos Demo"],
+    summary="Enable or Disable Fault Injection",
+    description="Toggle the controlled 500 ms runtime delay on /products/slow/{product_id} without editing code."
+)
+async def inject_fault(request: FaultInjectionRequest):
+    _fault_state["slow_lookup_enabled"] = request.enabled
+    return {
+        "fault_enabled": _fault_state["slow_lookup_enabled"],
+        "delay_ms": 500 if _fault_state["slow_lookup_enabled"] else 0,
+        "target_endpoint": "/products/slow/{product_id}",
+        "message": (
+            "Controlled 500 ms delay enabled on /products/slow/{product_id}."
+            if _fault_state["slow_lookup_enabled"]
+            else "Controlled 500 ms delay disabled on /products/slow/{product_id}."
+        ),
+    }
+
+
+@app.get(
+    "/demo/fault-status",
+    tags=["Chaos Demo"],
+    summary="Get Fault Injection Status",
+    description="Check whether the controlled 500 ms runtime delay is currently enabled."
+)
+async def get_fault_status():
+    return {
+        "fault_enabled": _fault_state["slow_lookup_enabled"],
+        "delay_ms": 500 if _fault_state["slow_lookup_enabled"] else 0,
+        "target_endpoint": "/products/slow/{product_id}",
+    }
+
+
 @app.get(
     "/products/slow/{product_id}",
     tags=["Products"],
@@ -138,10 +188,6 @@ async def get_products():
     }
 )
 async def slow_product_lookup(product_id: int):
-    # Controlled fault for ChaosTwin demonstration.
-    # The repair engine should remove this delay.
-    # Repair: removed artificial delay
-
     product = get_product_by_id(product_id)
 
     if product is None:
@@ -150,11 +196,13 @@ async def slow_product_lookup(product_id: int):
             detail="Product not found"
         )
 
+    if _fault_state["slow_lookup_enabled"]:
+        await asyncio.sleep(0.5)
+
     return {
         "message": "Slow product lookup completed",
         "product": product
     }
-
 
 @app.get(
     "/products/{product_id}",

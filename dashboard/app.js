@@ -1,4 +1,5 @@
 (() => {
+    const injectFaultBtn = document.getElementById("inject-fault-btn");
     const startBtn = document.getElementById("start-btn");
     const rollbackBtn = document.getElementById("rollback-btn");
     const loadingBanner = document.getElementById("loading-banner");
@@ -9,9 +10,11 @@
     const statusBadge = document.getElementById("status-badge");
     const phaseValue = document.getElementById("phase-value");
     const runningBadge = document.getElementById("running-badge");
+    const faultBadge = document.getElementById("fault-badge");
     const anomalyBadge = document.getElementById("anomaly-badge");
     const patchBadge = document.getElementById("patch-badge");
     const verificationBadge = document.getElementById("verification-badge");
+    const repairActionValue = document.getElementById("repair-action-value");
     const anomalyReasons = document.getElementById("anomaly-reasons");
 
     const baseP95 = document.getElementById("base-p95");
@@ -111,6 +114,14 @@
             setLoading(false);
         }
 
+        if (state.fault_status === "enabled") {
+            setBadge(faultBadge, "Enabled (500ms)", "warning");
+        } else if (state.fault_status === "disabled") {
+            setBadge(faultBadge, "Disabled", "success");
+        } else {
+            setBadge(faultBadge, "Unknown", "neutral");
+        }
+
         if (state.anomaly_detected === true) {
             setBadge(anomalyBadge, "Detected", "warning");
         } else if (state.anomaly_detected === false) {
@@ -118,6 +129,8 @@
         } else {
             setBadge(anomalyBadge, "Pending", "neutral");
         }
+
+        repairActionValue.textContent = state.repair_action || "None yet";
 
         anomalyReasons.innerHTML = "";
         if (Array.isArray(state.anomaly_reasons) && state.anomaly_reasons.length > 0) {
@@ -131,7 +144,13 @@
             anomalyReasons.classList.add("hidden");
         }
 
-        if (state.patch_applied) {
+        const repairApplied = Boolean(
+            state.patch_applied ||
+                (state.repair_mode === "runtime_fault" &&
+                    state.anomaly_detected === true &&
+                    state.fault_status === "disabled")
+        );
+        if (repairApplied) {
             setBadge(patchBadge, "Yes", "success");
         } else {
             setBadge(patchBadge, "No", "neutral");
@@ -181,12 +200,51 @@
             afterRequests
         );
 
-        patchDiff.textContent = state.patch_diff || "No patch diff generated yet.";
+        patchDiff.textContent =
+            state.patch_diff ||
+            (state.repair_mode === "runtime_fault"
+                ? state.repair_action || "Runtime fault toggle mode (no source file diff)."
+                : "No patch diff generated yet.");
 
         showError(state.error || "");
 
+        const canRollback =
+            Boolean(state.backup_file) ||
+            (state.repair_mode === "runtime_fault" && state.fault_status === "disabled");
+        injectFaultBtn.disabled = Boolean(state.running);
         startBtn.disabled = Boolean(state.running);
-        rollbackBtn.disabled = Boolean(state.running) || !state.backup_file;
+        rollbackBtn.disabled = Boolean(state.running) || !canRollback;
+    }
+
+    async function handleInjectFault() {
+        showError("");
+        showSuccess("");
+        injectFaultBtn.disabled = true;
+        setLoading(true, "Enabling 500 ms fault on Shadow Twin...");
+
+        try {
+            const res = await fetch("/fault/inject", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ enabled: true }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                throw new Error(data.detail || `Fault injection failed (HTTP ${res.status})`);
+            }
+            if (data.state) {
+                renderState(data.state);
+            }
+            showSuccess(
+                (data.fault && data.fault.message) ||
+                    "Controlled 500 ms fault enabled on Shadow Twin."
+            );
+        } catch (err) {
+            showError(err.message || "Failed to inject fault.");
+        } finally {
+            setLoading(false);
+            injectFaultBtn.disabled = false;
+        }
     }
 
     async function fetchStatus() {
@@ -288,11 +346,20 @@
         }
     }
 
+    injectFaultBtn.addEventListener("click", handleInjectFault);
     startBtn.addEventListener("click", handleStartWorkflow);
     rollbackBtn.addEventListener("click", handleRollback);
 
-    fetchStatus()
-        .then((state) => {
+    Promise.all([
+        fetchStatus(),
+        fetch("/fault-status", { cache: "no-store" })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null),
+    ])
+        .then(([state, faultInfo]) => {
+            if (faultInfo && typeof faultInfo.fault_enabled === "boolean") {
+                state.fault_status = faultInfo.fault_enabled ? "enabled" : "disabled";
+            }
             renderState(state);
             if (state.running) {
                 startPolling();

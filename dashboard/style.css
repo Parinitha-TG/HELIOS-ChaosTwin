@@ -114,6 +114,14 @@ code {
     background: var(--danger-hover);
 }
 
+.btn-warning {
+    background: #d97706;
+}
+
+.btn-warning:hover:not(:disabled) {
+    background: #b45309;
+}
+
 .banner {
     display: flex;
     align-items: center;

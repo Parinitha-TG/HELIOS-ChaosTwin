@@ -7,16 +7,18 @@ import asyncio
 from pathlib import Path
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+import httpx
 from pydantic import BaseModel, Field
 
 from chaos.runner import run_load_test, save_report
 from control.patcher import apply_validated_patch, generate_diff, rollback
 from control.state import get_state
-from control.verifier import verify_patch
+from control.verifier import compare_metrics, run_tests, verify_patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SHADOW_ROOT = PROJECT_ROOT / "shadow_twin"
@@ -67,6 +69,17 @@ class WorkflowRequest(BaseModel):
     )
     pytest_timeout: int = Field(default=60, ge=1)
     save_reports: bool = Field(default=True)
+    repair_mode: str = Field(
+        default="runtime_fault",
+        description="'runtime_fault' to toggle /demo/inject-fault, or 'code_patch' for AST-scoped code patching.",
+    )
+
+
+class FaultToggleRequest(BaseModel):
+    """Toggle runtime fault injection on the Shadow Twin."""
+
+    enabled: bool = Field(default=True)
+    target_url: str = Field(default="http://127.0.0.1:8001/products/slow/5")
 
 
 class RollbackRequest(BaseModel):
@@ -222,6 +235,33 @@ def prepare_scoped_patch(
     return proposed_content
 
 
+def _shadow_base_url(target_url: str) -> str:
+    """Extract scheme://host:port for Shadow Twin control calls."""
+    parts = urlsplit(target_url)
+    if not parts.scheme or not parts.netloc:
+        raise ValueError(f"Invalid Shadow Twin URL: {target_url}")
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+async def _get_shadow_fault(base_url: str) -> dict[str, Any]:
+    """Query Shadow Twin runtime fault status."""
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        response = await client.get(f"{base_url}/demo/fault-status")
+        response.raise_for_status()
+        return response.json()
+
+
+async def _set_shadow_fault(base_url: str, enabled: bool) -> dict[str, Any]:
+    """Enable or disable the Shadow Twin runtime fault via POST /demo/inject-fault."""
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        response = await client.post(
+            f"{base_url}/demo/inject-fault",
+            json={"enabled": enabled},
+        )
+        response.raise_for_status()
+        return response.json()
+
+
 def _ensure_shadow_only(shadow_root: str, target_file: str) -> tuple[Path, Path]:
     """Ensure operations target the Shadow Twin directory and never the live app."""
     resolved_shadow = Path(shadow_root).resolve()
@@ -258,6 +298,12 @@ async def run_healing_workflow(req: WorkflowRequest) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    effective_mode = (
+        "code_patch"
+        if (req.patched_content is not None and req.patched_content.strip())
+        else req.repair_mode
+    )
+
     state.reset_for_run(
         shadow_root=str(resolved_shadow),
         target_url=req.target_url,
@@ -265,9 +311,19 @@ async def run_healing_workflow(req: WorkflowRequest) -> dict[str, Any]:
         allowed_function=req.allowed_function,
         max_p95_ms=req.max_p95_ms,
         max_error_rate=req.max_error_rate,
+        repair_mode=effective_mode,
     )
 
     try:
+        base_url = _shadow_base_url(req.target_url)
+        try:
+            fault_info = await _get_shadow_fault(base_url)
+            state.fault_status = (
+                "enabled" if fault_info.get("fault_enabled") else "disabled"
+            )
+        except Exception:
+            state.fault_status = "unknown"
+
         # 1. Baseline load test on Shadow Twin
         baseline_report = await run_load_test(
             url=req.target_url,
@@ -294,13 +350,110 @@ async def run_healing_workflow(req: WorkflowRequest) -> dict[str, Any]:
         state.anomaly_reasons = reasons
 
         if not anomaly_detected:
+            state.repair_action = "No repair needed (Shadow Twin within thresholds)."
             state.finish(
                 phase="healthy_no_patch_needed",
                 status="no_action_needed",
             )
             return state.to_dict()
 
-        # 3. Apply approved patch via patcher
+        if effective_mode == "runtime_fault":
+            # 3a. Disable injected runtime fault on Shadow Twin
+            state.set_phase("disabling_fault")
+            fault_response = await _set_shadow_fault(base_url, enabled=False)
+            state.fault_status = (
+                "enabled" if fault_response.get("fault_enabled") else "disabled"
+            )
+            state.repair_action = (
+                fault_response.get("message")
+                or "Disabled runtime 500 ms fault via POST /demo/inject-fault."
+            )
+
+            # 4a. Run identical post-repair load test + pytest + performance verification
+            state.set_phase("verifying")
+            after_report = await run_load_test(
+                url=req.target_url,
+                method=req.method,
+                virtual_users=req.virtual_users,
+                duration_seconds=req.duration_seconds,
+                payload=req.payload,
+                headers=req.headers,
+                timeout=req.timeout,
+            )
+            state.post_repair_report = after_report
+            if req.save_reports:
+                save_report(after_report, REPORTS_DIR / "after.json")
+
+            after_metrics = normalize_metrics(after_report)
+            state.post_repair_metrics = after_metrics
+
+            verification = await asyncio.to_thread(
+                run_tests,
+                str(PROJECT_ROOT),
+                req.pytest_timeout,
+            )
+            verification["tests_success"] = verification["success"]
+            verification["performance_validation"] = None
+            verification["rollback_attempted"] = False
+            verification["rollback_success"] = None
+            verification["rollback_message"] = None
+
+            try:
+                perf_result = compare_metrics(baseline_metrics, after_metrics)
+                verification["performance_validation"] = perf_result
+                if not perf_result["accepted"]:
+                    verification["success"] = False
+            except (ValueError, TypeError) as exc:
+                verification["success"] = False
+                verification["performance_validation"] = {
+                    "accepted": False,
+                    "message": f"Invalid performance metrics: {exc}",
+                }
+
+            if verification["success"]:
+                verification["message"] = (
+                    "Verification passed. Tests and performance validation passed. "
+                    "Injected fault remains disabled on Shadow Twin."
+                )
+                state.verification = verification
+                state.finish(phase="completed", status="succeeded")
+                return state.to_dict()
+
+            # Roll back by re-enabling the runtime fault if verification fails
+            verification["rollback_attempted"] = True
+            try:
+                await _set_shadow_fault(base_url, enabled=True)
+                state.fault_status = "enabled"
+                verification["rollback_success"] = True
+                verification["rollback_message"] = (
+                    "Re-enabled runtime fault on Shadow Twin after failed verification."
+                )
+                verification["message"] = (
+                    "Verification failed. Runtime fault was re-enabled."
+                )
+            except Exception as rollback_exc:
+                verification["rollback_success"] = False
+                verification["rollback_message"] = str(rollback_exc)
+                verification["message"] = (
+                    "Verification failed AND runtime fault rollback failed."
+                )
+
+            state.verification = verification
+            if verification.get("rollback_success"):
+                state.finish(
+                    phase="rolled_back",
+                    status="rolled_back",
+                    error=verification.get("message"),
+                )
+            else:
+                state.finish(
+                    phase="failed",
+                    status="failed",
+                    error=verification.get("message"),
+                )
+            return state.to_dict()
+
+        # 3b. Apply approved code patch via patcher
         state.set_phase("applying_patch")
         original_content = resolved_target.read_text(encoding="utf-8")
         scoped_patched_content = prepare_scoped_patch(
@@ -324,6 +477,7 @@ async def run_healing_workflow(req: WorkflowRequest) -> dict[str, Any]:
         )
         state.patch_applied = True
         state.patch_message = patch_message
+        state.repair_action = f"Applied AST-scoped code patch to {req.allowed_function}()."
         state.backup_file = str(backup_path)
 
         # 4. Run identical post-repair load test + pytest + verify/rollback
@@ -411,6 +565,38 @@ async def trigger_workflow(request: WorkflowRequest) -> dict[str, Any]:
     return await run_healing_workflow(request)
 
 
+@app.get("/fault-status")
+async def get_controller_fault_status(
+    target_url: str = "http://127.0.0.1:8001/products/slow/5",
+) -> dict[str, Any]:
+    """Query the Shadow Twin runtime fault status and update controller state."""
+    state = get_state()
+    try:
+        base_url = _shadow_base_url(target_url)
+        fault_info = await _get_shadow_fault(base_url)
+        state.fault_status = (
+            "enabled" if fault_info.get("fault_enabled") else "disabled"
+        )
+        return fault_info
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Shadow Twin unreachable: {exc}") from exc
+
+
+@app.post("/fault/inject")
+async def proxy_fault_inject(request: FaultToggleRequest) -> dict[str, Any]:
+    """Enable or disable the Shadow Twin runtime fault from the dashboard."""
+    state = get_state()
+    try:
+        base_url = _shadow_base_url(request.target_url)
+        fault_info = await _set_shadow_fault(base_url, request.enabled)
+        state.fault_status = (
+            "enabled" if fault_info.get("fault_enabled") else "disabled"
+        )
+        return {"fault": fault_info, "state": state.to_dict()}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Shadow Twin unreachable: {exc}") from exc
+
+
 @app.post("/workflow/demo")
 async def trigger_demo_workflow() -> dict[str, Any]:
     """Run the controlled Shadow Twin demo workflow without requiring client-side paths."""
@@ -424,31 +610,51 @@ async def trigger_demo_workflow() -> dict[str, Any]:
         shadow_root=str(DEFAULT_SHADOW_ROOT),
         target_file=str(DEFAULT_TARGET_FILE),
         allowed_function="slow_product_lookup",
-        patched_content="",
+        patched_content=None,
+        repair_mode="runtime_fault",
     )
     return await run_healing_workflow(demo_request)
 
 
 @app.post("/rollback")
 async def trigger_rollback(request: RollbackRequest | None = None) -> dict[str, Any]:
-    """Manually roll back a Shadow Twin file from its backup."""
+    """Roll back a Shadow Twin code patch or re-enable the runtime fault."""
     req = request or RollbackRequest()
     state = get_state()
     shadow_root = req.shadow_root or state.shadow_root or str(DEFAULT_SHADOW_ROOT)
     file_path = req.file_path or state.target_file or str(DEFAULT_TARGET_FILE)
     backup_file = req.backup_file or state.backup_file
 
-    if not backup_file:
-        raise HTTPException(
-            status_code=400,
-            detail="No backup_file provided or recorded in controller state.",
-        )
+    if backup_file:
+        try:
+            _ensure_shadow_only(shadow_root, file_path)
+            message = rollback(shadow_root, file_path, backup_file)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    try:
-        _ensure_shadow_only(shadow_root, file_path)
-        message = rollback(shadow_root, file_path, backup_file)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        state.set_phase("rolled_back", status="rolled_back")
+        return {"success": True, "message": message, "state": state.to_dict()}
 
-    state.set_phase("rolled_back", status="rolled_back")
-    return {"success": True, "message": message, "state": state.to_dict()}
+    if state.repair_mode == "runtime_fault":
+        try:
+            base_url = _shadow_base_url(
+                state.target_url or "http://127.0.0.1:8001/products/slow/5"
+            )
+            fault_info = await _set_shadow_fault(base_url, enabled=True)
+            state.fault_status = (
+                "enabled" if fault_info.get("fault_enabled") else "disabled"
+            )
+            state.repair_action = "Rolled back by re-enabling runtime 500 ms fault."
+            state.set_phase("rolled_back", status="rolled_back")
+            return {
+                "success": True,
+                "message": "Runtime fault re-enabled on Shadow Twin.",
+                "state": state.to_dict(),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    raise HTTPException(
+        status_code=400,
+        detail="No backup_file provided or runtime fault state to roll back.",
+    )

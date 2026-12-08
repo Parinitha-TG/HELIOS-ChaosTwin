@@ -29,6 +29,9 @@ class ControllerState:
     patch_applied: bool = False
     patch_diff: str | None = None
     patch_message: str | None = None
+    repair_mode: str = "runtime_fault"
+    fault_status: str = "unknown"
+    repair_action: str | None = None
     post_repair_report: dict[str, Any] | None = None
     post_repair_metrics: dict[str, float] | None = None
     verification: dict[str, Any] | None = None
@@ -43,6 +46,7 @@ class ControllerState:
         allowed_function: str,
         max_p95_ms: float,
         max_error_rate: float,
+        repair_mode: str = "runtime_fault",
     ) -> None:
         """Reset transient fields at the start of a workflow run."""
         now = datetime.now().isoformat()
@@ -67,6 +71,8 @@ class ControllerState:
         self.patch_applied = False
         self.patch_diff = None
         self.patch_message = None
+        self.repair_mode = repair_mode
+        self.repair_action = None
         self.post_repair_report = None
         self.post_repair_metrics = None
         self.verification = None

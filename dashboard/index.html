@@ -21,6 +21,9 @@
                 </p>
             </div>
             <div class="actions">
+                <button id="inject-fault-btn" class="btn btn-warning" type="button">
+                    Inject 500ms Fault
+                </button>
                 <button id="start-btn" class="btn btn-primary" type="button">
                     Start Chaos Test / Healing
                 </button>
@@ -54,11 +57,15 @@
                     <span id="running-badge" class="badge badge-neutral">No</span>
                 </div>
                 <div class="status-item">
+                    <span class="label">Fault Status</span>
+                    <span id="fault-badge" class="badge badge-neutral">Unknown</span>
+                </div>
+                <div class="status-item">
                     <span class="label">Anomaly Detected</span>
                     <span id="anomaly-badge" class="badge badge-neutral">Pending</span>
                 </div>
                 <div class="status-item">
-                    <span class="label">Patch Applied</span>
+                    <span class="label">Patch / Repair Applied</span>
                     <span id="patch-badge" class="badge badge-neutral">No</span>
                 </div>
                 <div class="status-item">
@@ -66,6 +73,9 @@
                     <span id="verification-badge" class="badge badge-neutral">Pending</span>
                 </div>
             </div>
+            <p class="meta-line">
+                <strong>Repair Action:</strong> <span id="repair-action-value">None yet</span>
+            </p>
             <ul id="anomaly-reasons" class="reasons-list hidden"></ul>
         </section>
 
